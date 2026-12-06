@@ -1,7 +1,7 @@
 {
   "last_http_status": null,
-  "last_request_at": "2026-12-05T20:59:32.492930+00:00",
-  "not_before": "2026-12-05T21:00:32.492930+00:00",
+  "last_request_at": "2026-12-06T21:00:31.796077+00:00",
+  "not_before": "2026-12-06T21:01:31.796077+00:00",
   "reason": "minimum_interval",
   "schema": 1
 }
