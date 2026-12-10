@@ -2,11 +2,11 @@
 "_meta": {
 "colecao": "UCSB-CHG/CHIRPS/DAILY",
 "obs": "Os campos colecao, verificado_em e ultimo_dia_disponivel registram a ultima consulta da rotina Earth Engine. A fonte, a versao, a cobertura e a condicao preliminar de cada mes estao no respectivo registro mensal. A disponibilidade CHIRPS v3 na origem e auditada separadamente em dados/status_chirps.json.",
-"ultimo_dia_disponivel": "2026-09-30",
+"ultimo_dia_disponivel": "2026-10-31",
 "ultimo_mes_chirps_v3_processado": "2026-12",
 "ultimo_status_chirps_v3_processado": "prelim",
 "validacao_pior_desvio_mediano_pct": 0.0,
-"verificado_em": "2026-12-08 21:21 UTC"
+"verificado_em": "2026-12-10 00:04 UTC"
 },
 "2026-01": {
 "ano": 2026,
