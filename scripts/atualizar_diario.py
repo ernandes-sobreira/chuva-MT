@@ -160,7 +160,16 @@ def calcular_lote(ee, colecao, banda, fc, datas):
     for d in datas:
         col = colecao_dia(ee, colecao, d)
         nimg = col.size()
-        img = col.select(banda).sum().rename("chuva_mm")
+        # Um dia sem nenhuma imagem horária (falha na publicação do GSMaP) gera
+        # uma soma sem bandas e derrubava o lote inteiro no reduceRegions.
+        # Nesse caso usamos uma imagem totalmente mascarada: a média sai nula,
+        # n_img fica 0 e o dia é apenas registrado como incompleto, sem valor.
+        vazia = ee.Image.constant(0).rename("chuva_mm").updateMask(0)
+        img = ee.Image(ee.Algorithms.If(
+            nimg.gt(0),
+            col.select(banda).sum().rename("chuva_mm"),
+            vazia,
+        ))
         red = img.reduceRegions(
             collection=fc,
             reducer=ee.Reducer.mean().setOutputs(["chuva_mm"]),
