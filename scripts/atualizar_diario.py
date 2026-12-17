@@ -9,9 +9,9 @@ A página histórica continua usando CHIRPS. Este arquivo alimenta apenas a aba 
 Regras:
 - autentica no Earth Engine com a mesma conta de serviço do fluxo mensal;
 - considera o dia civil de Mato Grosso em UTC-4 (00:00–24:00 local = 04:00–04:00 UTC);
-- só grava dias com 24 imagens horárias disponíveis;
-- soma hourlyPrecipRate (mm/h) ao longo das 24 horas e calcula a média espacial por município;
-- mantém pelo menos 365 dias completos recentes para permitir download de um ano inteiro;
+- só grava dias com as 24 horas distintas e dados válidos para todos os municípios;
+- soma hourlyPrecipRate (mm/h) apenas em pixels com 24 horas válidas e calcula a média espacial por município;
+- tenta preencher a janela recente de 365 dias, mantendo lacunas sem inventar dados;
 - depois, acrescenta dias novos e recalcula os 14 dias mais recentes para incorporar revisões NRT;
 - mantém uma janela móvel de até 400 dias no repositório.
 
@@ -19,8 +19,10 @@ Nenhum valor é estimado ou preenchido quando faltam imagens ou municípios.
 """
 import datetime as dt
 import json
+import math
 import os
 import sys
+import tempfile
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARQ_MALHA = os.path.join(RAIZ, "dados", "municipios_mt.geojson")
@@ -92,35 +94,68 @@ def colecao_dia(ee, colecao, d):
 def ultimo_instante(ee, colecao):
     ms = ee.ImageCollection(colecao).aggregate_max("system:time_start").getInfo()
     if ms is None:
-        sys.exit("ERRO: a coleção %s não devolveu imagens." % colecao)
+        return None
     return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc)
+
+
+def conferir_dia(col, d):
+    """Consulta leve, antes de construir qualquer soma ou redução espacial."""
+    n = col.size().getInfo()
+    if n != 24:
+        return n, False
+    # Uma duplicata não pode compensar uma hora ausente.
+    ini = utc_inicio_dia_local(d)
+    esperados = {int((ini + dt.timedelta(hours=h)).timestamp() * 1000)
+                 for h in range(24)}
+    instantes = col.aggregate_array("system:time_start").getInfo()
+    return n, instantes is not None and len(instantes) == 24 and set(instantes) == esperados
 
 
 def ultimo_dia_completo(ee, colecao, ult_utc):
     local = ult_utc + dt.timedelta(hours=FUSO_H)
     d = local.date()
     for _ in range(10):
-        n = colecao_dia(ee, colecao, d).size().getInfo()
-        log("  conferindo %s: %d imagens horárias" % (d.isoformat(), n))
-        if n == 24:
+        n, completo = conferir_dia(colecao_dia(ee, colecao, d), d)
+        log("  conferindo %s: %d imagens horárias; horas completas: %s" %
+            (d.isoformat(), n, completo))
+        if completo:
             return d
         d -= dt.timedelta(days=1)
-    sys.exit("ERRO: não encontrei um dia completo (24 imagens) nos últimos 10 dias disponíveis da coleção.")
+    return None
 
 
 def ler_saida():
-    if not os.path.exists(ARQ_SAIDA):
-        return {"_meta": {}, "dias": {}}
     try:
         with open(ARQ_SAIDA, encoding="utf-8") as f:
             x = json.load(f)
-        if not isinstance(x, dict):
-            return {"_meta": {}, "dias": {}}
-        x.setdefault("_meta", {})
-        x.setdefault("dias", {})
-        return x
-    except Exception:
+    except FileNotFoundError:
         return {"_meta": {}, "dias": {}}
+    # Erro de leitura ou JSON inválido deve interromper, nunca zerar a série.
+    if (not isinstance(x, dict) or not isinstance(x.get("_meta"), dict)
+            or not isinstance(x.get("dias"), dict)):
+        raise ValueError("Formato inválido de diario.json; arquivo preservado.")
+    for k in x["dias"]:
+        if dt.date.fromisoformat(k).isoformat() != k:
+            raise ValueError("Data inválida em diario.json: %s" % k)
+    return x
+
+
+def gravar_saida(saida):
+    """Substitui o JSON somente depois de serializá-lo integralmente."""
+    temporario = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=os.path.dirname(ARQ_SAIDA),
+                prefix=".diario-", suffix=".tmp", delete=False) as f:
+            temporario = f.name
+            json.dump(saida, f, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporario, ARQ_SAIDA)
+    finally:
+        if temporario is not None and os.path.exists(temporario):
+            os.unlink(temporario)
 
 
 def datas_para_calcular(saida, ultimo):
@@ -132,9 +167,8 @@ def datas_para_calcular(saida, ultimo):
         except ValueError:
             pass
 
-    # Garante uma janela contínua de pelo menos 365 dias completos.
-    # Se o arquivo atual tiver menos dias, a rotina preenche retroativamente
-    # somente os dias que ainda faltam, sem recalcular toda a janela.
+    # Tenta preencher as lacunas da janela recente de 365 dias.
+    # Datas ainda indisponíveis continuam ausentes e serão tentadas novamente.
     alvo_ini = ultimo - dt.timedelta(days=DIAS_INICIAIS - 1)
     wanted = set()
     d = alvo_ini
@@ -155,43 +189,74 @@ def datas_para_calcular(saida, ultimo):
 
 
 def calcular_lote(ee, colecao, banda, fc, datas):
-    """Calcula vários dias em uma única avaliação do Earth Engine."""
-    tudo = ee.FeatureCollection([])
+    """Valida as horas no cliente e reduz somente dias completos em lote."""
+    tudo = None
+    counts = {}
+    elegiveis = set()
     for d in datas:
         col = colecao_dia(ee, colecao, d)
-        nimg = col.size()
-        img = col.select(banda).sum().rename("chuva_mm")
+        data_txt = d.isoformat()
+        nimg, completo = conferir_dia(col, d)
+        counts[data_txt] = nimg
+        if not completo:
+            log("    %s ignorado: %d imagens; não contém as 24 horas distintas." %
+                (data_txt, nimg))
+            continue
+        elegiveis.add(data_txt)
+        chuva = col.select(banda)
+        # sum() ignora pixels mascarados. Exclua totais parciais antes da
+        # média espacial, sem preencher os pixels de chuva com zero.
+        img = chuva.sum().updateMask(chuva.count().eq(24)).rename("chuva_mm")
         red = img.reduceRegions(
             collection=fc,
             reducer=ee.Reducer.mean().setOutputs(["chuva_mm"]),
             scale=ESCALA_M,
             tileScale=4,
         )
-        data_txt = d.isoformat()
 
         def marcar(f):
             return f.set({"data": data_txt, "n_img": nimg})
 
         red = red.map(marcar)
-        tudo = tudo.merge(red)
+        tudo = red if tudo is None else tudo.merge(red)
+
+    if tudo is None:
+        return {}, counts
 
     info = tudo.select(
         ["CD_MUN", "NM_MUN", "chuva_mm", "data", "n_img"],
         retainGeometry=False,
     ).getInfo()
     out = {}
-    counts = {}
+    vistos = set()
+    duplicados = set()
     for ft in info.get("features", []):
         p = ft.get("properties", {})
         data = str(p.get("data", ""))
-        counts[data] = int(p.get("n_img") or 0)
-        if counts[data] != 24:
+        if data not in elegiveis or p.get("n_img") != 24:
             continue
-        cod = str(p.get("CD_MUN", ""))
+        cod = p.get("CD_MUN")
+        if cod is None or not str(cod).strip():
+            continue
+        cod = str(cod)
+        chave = (data, cod)
+        if chave in vistos:
+            duplicados.add(data)
+            continue
+        vistos.add(chave)
         val = p.get("chuva_mm")
-        if not cod or val is None:
+        if val is None or isinstance(val, bool):
             continue
-        out.setdefault(data, {})[cod] = round(float(val), 2)
+        try:
+            val = float(val)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(val) or val < 0:
+            continue
+        out.setdefault(data, {})[cod] = round(val, 2)
+    for data in duplicados:
+        log("    %s ignorado: município duplicado na redução." % data)
+        out.pop(data, None)
     return out, counts
 
 
@@ -199,23 +264,37 @@ def main():
     ee = iniciar_ee()
     colecao = os.environ.get("DIARIO_COLECAO", "").strip() or COLECAO_PADRAO
     banda = os.environ.get("DIARIO_BANDA", "").strip() or BANDA_PADRAO
-    feats, fc = carregar_malha(ee)
     saida = ler_saida()
+    feats, fc = carregar_malha(ee)
+    codigos = {ft["properties"]["CD_MUN"] for ft in feats}
+    if len(codigos) != len(feats):
+        raise ValueError("Códigos municipais duplicados na malha.")
 
     ult_utc = ultimo_instante(ee, colecao)
+    if ult_utc is None:
+        log("AVISO: coleção sem imagens; arquivo diário preservado.")
+        return
     log("Coleção diária: %s | banda: %s | último instante disponível: %s" %
         (colecao, banda, iso_utc(ult_utc)))
     ultimo = ultimo_dia_completo(ee, colecao, ult_utc)
+    if ultimo is None:
+        log("AVISO: nenhum dia completo nos últimos 10 dias da fonte; arquivo diário preservado.")
+        return
     log("Último dia completo em Mato Grosso (UTC-4): %s" % ultimo.isoformat())
 
+    dias = saida["dias"].copy()
+    ultimo_salvo_antes = max(dias, default=None)
     datas = datas_para_calcular(saida, ultimo)
+    if ultimo_salvo_antes is not None:
+        corte_atual = dt.date.fromisoformat(ultimo_salvo_antes) - dt.timedelta(days=DIAS_MANTER - 1)
+        datas = [d for d in datas if d >= corte_atual]
     if datas:
         log("Dias a calcular/recalcular: %d (%s a %s)" %
             (len(datas), datas[0].isoformat(), datas[-1].isoformat()))
     else:
-        log("Nenhum dia novo para calcular; atualizando apenas os metadados da verificação.")
+        log("Nenhum dia novo para calcular.")
 
-    dias = saida.get("dias", {})
+    n_gravados = 0
     for i in range(0, len(datas), LOTE_DIAS):
         lote = datas[i:i + LOTE_DIAS]
         log("  lote %s a %s" % (lote[0].isoformat(), lote[-1].isoformat()))
@@ -227,9 +306,9 @@ def main():
             if nimg != 24:
                 log("    %s incompleto (%d imagens); não gravado." % (k, nimg))
                 continue
-            if len(v) != len(feats):
-                log("    %s devolveu %d de %d municípios; não gravado." %
-                    (k, len(v), len(feats)))
+            if set(v) != codigos:
+                log("    %s devolveu %d de %d municípios esperados (ou códigos divergentes); não gravado." %
+                    (k, len(set(v) & codigos), len(codigos)))
                 continue
             dias[k] = {
                 "v": v,
@@ -239,18 +318,25 @@ def main():
                 "banda": banda,
                 "preliminar": True,
             }
+            n_gravados += 1
             media = sum(v.values()) / len(v)
             log("    %s gravado: %d municípios, média simples %.1f mm, mínimo %.1f, máximo %.1f" %
                 (k, len(v), media, min(v.values()), max(v.values())))
 
-    corte = ultimo - dt.timedelta(days=DIAS_MANTER - 1)
-    dias = {
-        k: v for k, v in dias.items()
-        if k >= corte.isoformat() and k <= ultimo.isoformat()
-    }
+    if not n_gravados:
+        log("AVISO: nenhum dia validado nesta execução; arquivo diário preservado.")
+        return
+
+    # A retenção só avança quando um dia mais recente foi efetivamente
+    # gravado. Uma fonte atrasada/incompleta não pode apagar registros novos.
+    ultimo_salvo = max(dias)
+    if ultimo_salvo_antes is None or ultimo_salvo > ultimo_salvo_antes:
+        corte = dt.date.fromisoformat(ultimo_salvo) - dt.timedelta(days=DIAS_MANTER - 1)
+        dias = {k: v for k, v in dias.items() if k >= corte.isoformat()}
 
     agora = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     meta = {
+        **saida["_meta"],
         "fonte": "JAXA GSMaP v8 operational (NRT)",
         "colecao": colecao,
         "banda": banda,
@@ -258,18 +344,13 @@ def main():
         "fuso_dia": "UTC-4 (Mato Grosso)",
         "verificado_em": agora,
         "ultimo_instante_disponivel_utc": iso_utc(ult_utc),
-        "ultimo_dia_completo_local": ultimo.isoformat(),
+        "ultimo_dia_completo_local": ultimo_salvo,
+        "ultimo_dia_completo_na_fonte_local": ultimo.isoformat(),
         "dias_armazenados": len(dias),
         "janela_max_dias": DIAS_MANTER,
         "observacao": "Série diária separada da série histórica CHIRPS; produto NRT/provisório, sujeito a revisões.",
     }
-    with open(ARQ_SAIDA, "w", encoding="utf-8") as f:
-        json.dump(
-            {"_meta": meta, "dias": dict(sorted(dias.items()))},
-            f,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+    gravar_saida({**saida, "_meta": meta, "dias": dict(sorted(dias.items()))})
     log("Concluído. %d dias disponíveis na aba diária." % len(dias))
 
 
