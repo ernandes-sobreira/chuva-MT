@@ -1,7 +1,7 @@
 {
-  "last_http_status": 429,
-  "last_request_at": "2026-12-16T21:28:34.206119+00:00",
-  "not_before": "2026-12-17T21:28:34.206119+00:00",
-  "reason": "origin_rate_limit",
+  "last_http_status": null,
+  "last_request_at": "2026-12-18T17:54:16.911599+00:00",
+  "not_before": "2026-12-18T17:55:16.911599+00:00",
+  "reason": "minimum_interval",
   "schema": 1
 }
