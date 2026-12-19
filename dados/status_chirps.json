@@ -1,7 +1,7 @@
 {
   "_meta": {
-    "verificado_em": "2026-12-16T20:21:37+00:00",
-    "data_verificacao": "2026-12-16",
+    "verificado_em": "2026-12-19T15:57:33+00:00",
+    "data_verificacao": "2026-12-19",
     "fonte": "Climate Hazards Center, CHIRPS v3.0, daily/sat",
     "observacao": "Arquivo final encontrado não implica que os valores municipais já foram recalculados. Versões distintas não são misturadas."
   },
@@ -64,11 +64,11 @@
     },
     "2026-11": {
       "fonte": "CHIRPS v3.0 sat",
-      "situacao_na_origem": "preliminar",
-      "dias_final": 0,
+      "situacao_na_origem": "final",
+      "dias_final": 30,
       "dias_preliminar": 30,
       "dias_necessarios": 30,
-      "final_completo": false,
+      "final_completo": true,
       "preliminar_completo": true,
       "situacao_no_site": "parcial",
       "versao_no_site": "CHIRPS-v3.0-sat-official",
@@ -80,7 +80,7 @@
       "fonte": "CHIRPS v3.0 sat",
       "situacao_na_origem": "parcial",
       "dias_final": 0,
-      "dias_preliminar": 10,
+      "dias_preliminar": 15,
       "dias_necessarios": 31,
       "final_completo": false,
       "preliminar_completo": false,
