@@ -90,7 +90,15 @@ publicada pelo CHC. Nenhum download CHC é disparado por um push de código.
 - O publicador salva o lote no Git mesmo se o processamento falhar normalmente.
   Um cancelamento/encerramento abrupto pode perder apenas o lote ainda local
   (até cinco dias). Checkpoints de execuções anteriores continuam no repositório.
-- O primeiro HTTP 429 ou 503 encerra os downloads daquela execução. O prazo
+- Um HTTP 403 em um GeoTIFF ou na listagem de diretório interrompe a execução
+  com erro visível. Só se preserva o estado, sem nova tentativa no lote.
+  Os dois fluxos aguardam pelo menos 24 horas (política local) e respeitam
+  qualquer prazo maior já registrado ou indicado por `Retry-After`.
+  `.state/chirps-v3/control.json` identifica a pausa por `origin_forbidden`.
+  `last_forbidden` mantém o caminho, horário UTC e prazo do último 403 após
+  a retomada. Se persistir, siga a [orientação do CHC](https://data.chc.ucsb.edu/)
+  e informe ao suporte o horário e o IP público de saída, se conhecido.
+- O primeiro HTTP 429 ou 503 no conversor encerra os downloads daquela execução. O prazo
   `Retry-After` é aceito em segundos ou como data HTTP e nunca é reduzido por
   um teto de espera. Sem prazo utilizável, a pausa é de 24 horas. O próximo
   agendamento verifica o controle persistido antes de consultar a origem.

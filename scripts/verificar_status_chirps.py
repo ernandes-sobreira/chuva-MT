@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from chirps_checkpoint import load_control, may_request
+from chirps_checkpoint import load_control, may_request, stop_forbidden
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "dados" / "status_chirps.json"
@@ -91,11 +91,13 @@ def audit(now=None):
                 links = directory_listing(url)
                 sources[(kind, year)] = {"days": parse_daily_names(links, year, kind), "error": None}
             except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    stop_forbidden(ROOT / ".state" / "chirps-v3", url, exc)
                 if exc.code == 404:
                     sources[(kind, year)] = {"days": set(), "error": None}
                 else:
                     raise
-            time.sleep(0.8)
+            time.sleep(1)
 
     data = load_months()
     output = {}

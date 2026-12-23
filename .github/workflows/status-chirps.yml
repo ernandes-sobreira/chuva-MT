@@ -25,7 +25,16 @@ jobs:
         with:
           python-version: "3.11"
       - name: Verificar diretórios oficiais CHIRPS v3
+        id: auditoria
         run: python scripts/verificar_status_chirps.py
+      - name: Preservar pausa sem publicar auditoria incompleta
+        if: ${{ failure() && steps.auditoria.outcome == 'failure' && !cancelled() }}
+        run: |
+          if [ -n "$(git status --porcelain -- .state/chirps-v3/control.json)" ]; then
+            git config user.name "chuva-mt-bot"
+            git config user.email "chuva-mt-bot@users.noreply.github.com"
+            python scripts/publicar_chirps_v3.py --checkpoint-only
+          fi
       - name: Publicar auditoria no site
         run: |
           git config user.name "chuva-mt-bot"

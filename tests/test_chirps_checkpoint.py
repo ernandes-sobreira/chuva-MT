@@ -178,6 +178,158 @@ class RetryAndStateTests(OfflineCase):
             self.assertNotEqual(cp.checkpoint_path(fx.state, ctx), cp.checkpoint_path(fx.state, altered))
 
 
+class ForbiddenTests(OfflineCase):
+    def test_first_final_forbidden_preserves_partial_november_and_blocks_audit(self):
+        fx = Fixture(self)
+        fx.clock.value = dt.datetime(2026, 12, 22, 19, 38, 59, tzinfo=cp.UTC)
+        fx.data['2026-11'] = {**fx.data['2026-10'], 'parcial': True, 'dias_observados': 25}
+        fx.months.write_text(json.dumps(fx.data))
+        fx.status.write_text(json.dumps({'meses': {
+            '2026-11': {'final_completo': True, 'dias_preliminar': 30},
+            '2026-12': {'final_completo': False, 'dias_preliminar': 15}}}))
+        csv = fx.months.parent / 'mensal/2026-11.csv'
+        csv.parent.mkdir()
+        csv.write_text('5100000,2026,11,99,CHIRPS-v3.0-sat,preliminar\n')
+        before = {p: p.read_bytes() for p in (fx.months, fx.status, csv)}
+        fx.candidate.parent.mkdir()
+        fx.candidate.write_text('stale')
+        fx.failures[1] = (403, {})
+        with self.assertRaisesRegex(cp.OriginForbidden, r'403.*final/sat/2026/.*2026\.11\.01'):
+            fx.run()
+        control = cp.load_control(fx.state)
+        self.assertEqual(control['reason'], 'origin_forbidden')
+        self.assertEqual(control['last_http_status'], 403)
+        self.assertEqual(control['last_forbidden']['at'], cp.iso(fx.clock.now()))
+        self.assertEqual(control['last_forbidden']['path'],
+                         '/products/CHIRPS/v3.0/daily/final/sat/2026/chirps-v3.0.sat.2026.11.01.tif')
+        self.assertEqual(control['not_before'], cp.iso(fx.clock.now() + dt.timedelta(days=1)))
+        fx.clock.sleep(86399)
+        fx.run()
+        with patch.object(audit, 'directory_listing') as listing:
+            audit.main()
+            listing.assert_not_called()
+        with self.assertRaises(cp.DeferredDownload):
+            process.download(fx.requests[0][0], fx.root / 'day.tif')
+        self.assertEqual(fx.clock.sleeps, [86399])
+        self.assertEqual(len(fx.requests), 1)
+        self.assertFalse(fx.candidate.exists())
+        self.assertFalse(list(fx.state.glob('work-*.json')))
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    def test_retry_after_never_shortens_forbidden_pause(self):
+        fx = Fixture(self)
+        now = fx.clock.now()
+        for value, days in [(None, 1), ('invalid', 1), ('0', 1), ('60', 1),
+                            ('172800', 2), ('Wed, 11 Nov 2026 18:00:00 GMT', 3)]:
+            with self.subTest(value=value):
+                state = fx.root / str(value)
+                until = cp.defer_origin(state, value, 403)
+                self.assertEqual(until, now + dt.timedelta(days=days))
+                self.assertFalse(cp.may_request(state, until - dt.timedelta(microseconds=1)))
+                self.assertTrue(cp.may_request(state, until))
+                self.assertEqual(cp.defer_origin(state, '1', 403), until)
+
+    def test_prelim_forbidden_resumes_only_missing_days_and_keeps_incident(self):
+        fx = Fixture(self)
+        fx.status.write_text(json.dumps({'meses': {'2026-11': {'dias_preliminar': 4}}}))
+        fx.failures[3] = (403, {'Retry-After': '172800'})
+        with self.assertRaises(cp.OriginForbidden):
+            fx.run()
+        before = fx.checkpoint()['days']
+        self.assertEqual(set(before), {'01', '02'})
+        incident = cp.load_control(fx.state)['last_forbidden']
+        fx.failures.clear()
+        fx.clock.tomorrow()
+        fx.run()
+        self.assertEqual(len(fx.requests), 3)
+        self.assertFalse(fx.candidate.exists())
+        fx.clock.tomorrow()
+        fx.run()
+        self.assertEqual([u[-6:-4] for u, _ in fx.requests], ['01', '02', '03', '03', '04'])
+        self.assertTrue(all('/prelim/sat/' in u for u, _ in fx.requests))
+        self.assertEqual(cp.load_control(fx.state)['last_forbidden'], incident)
+        for day, record in before.items():
+            self.assertEqual(fx.checkpoint()['days'][day], record)
+        candidate = json.loads(fx.candidate.read_text())
+        self.assertTrue(candidate['record']['preliminar'])
+        self.assertTrue(candidate['record']['parcial'])
+        self.assertEqual(fx.months.read_bytes(), fx.original_bytes)
+
+    def test_final_forbidden_on_last_day_requires_all_final_rasters(self):
+        fx = Fixture(self)
+        fx.status.write_text(json.dumps({'meses': {'2026-10': {'final_completo': True}}}))
+        fx.failures[31] = (403, None)
+        for _ in range(6):
+            fx.run()
+            fx.clock.tomorrow()
+        path = next(fx.state.glob('work-*.json'))
+        before = path.read_bytes()
+        with self.assertRaises(cp.OriginForbidden):
+            fx.run()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(fx.candidate.exists())
+        self.assertEqual(fx.months.read_bytes(), fx.original_bytes)
+        fx.clock.tomorrow()
+        fx.failures.clear()
+        fx.run()
+        self.assertEqual(len(fx.requests), 32)
+        self.assertEqual(fx.requests[-1][0], fx.requests[-2][0])
+        self.assertTrue(all('/final/sat/' in url for url, _ in fx.requests))
+        states = {path.name: fx.checkpoint()}
+        key, record = publish.validate_candidate(json.loads(fx.candidate.read_text()), states)
+        self.assertEqual(key, '2026-10')
+        self.assertEqual(record['dias_observados'], 31)
+        self.assertFalse(record['parcial'] or record['preliminar'])
+        self.assertEqual(fx.months.read_bytes(), fx.original_bytes)
+
+    def test_forbidden_during_listing_preserves_status_and_blocks_processor(self):
+        fx = Fixture(self)
+        original = fx.status.read_bytes()
+        error = HTTPError('https://example.invalid/', 403, 'Forbidden', {'Retry-After': '172800'}, None)
+        with patch.object(audit, 'OUT', fx.status), patch.object(audit, 'MONTHS', fx.months), \
+             patch.object(audit, 'directory_listing', side_effect=error) as listing, \
+             patch('sys.stderr', new_callable=io.StringIO) as log:
+            with self.assertRaises(SystemExit) as failure:
+                audit.main()
+            self.assertEqual(failure.exception.code, 1)
+            self.assertIn('HTTP 403', log.getvalue())
+            listing.assert_called_once()
+        control = cp.load_control(fx.state)
+        self.assertEqual(control['not_before'], cp.iso(fx.clock.now() + dt.timedelta(days=2)))
+        self.assertIn('/final/sat/', control['last_forbidden']['path'])
+        fx.clock.tomorrow()
+        fx.run()
+        self.assertEqual(fx.requests, [])
+        self.assertEqual(fx.status.read_bytes(), original)
+        self.assertEqual(fx.months.read_bytes(), fx.original_bytes)
+
+    def test_control_merge_keeps_longer_pause_and_latest_incident(self):
+        fx = Fixture(self)
+        cp.defer_origin(fx.state, '172800', 403, source=process.BASE + '/first?token=secret')
+        blocked = cp.load_control(fx.state)
+        self.assertNotIn('secret', json.dumps(blocked))
+        cp.mark_request(fx.root / 'other')
+        short = cp.load_control(fx.root / 'other')
+        for a, b in ((short, blocked), (blocked, short)):
+            self.assertEqual(cp.merge_state(a, b, 'control.json'), blocked)
+        fx.clock.tomorrow()
+        cp.defer_origin(fx.root / 'other', '259200', 503)
+        later = cp.load_control(fx.root / 'other')
+        merged = cp.merge_state(blocked, later, 'control.json')
+        self.assertEqual(merged['last_http_status'], 503)
+        self.assertEqual(merged['reason'], 'origin_rate_limit')
+        self.assertEqual(merged['last_forbidden'], blocked['last_forbidden'])
+
+    def test_other_http_errors_still_propagate(self):
+        fx = Fixture(self)
+        fx.failures[1] = (404, {})
+        with self.assertRaises(HTTPError) as failure:
+            fx.run()
+        self.assertEqual(failure.exception.code, 404)
+        self.assertNotIn('last_forbidden', cp.load_control(fx.state))
+        self.assertEqual(len(fx.requests), 1)
+
+
 class ProcessingTests(OfflineCase):
     def test_five_files_then_resume_without_redownload(self):
         fx = Fixture(self)

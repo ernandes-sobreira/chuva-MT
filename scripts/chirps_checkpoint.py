@@ -10,6 +10,7 @@ import re
 import tempfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SCHEMA = 1
 ALGORITHM = "municipal-pixel-center-daily-mean-v1"
@@ -21,6 +22,10 @@ UTC = dt.timezone.utc
 
 class DeferredDownload(Exception):
     """Origem pediu pausa. Estado válido pode ser salvo, mas mês não publicado."""
+
+
+class OriginForbidden(RuntimeError):
+    """Acesso negado. Preservar o controle e sinalizar falha na execução."""
 
 
 def now_utc():
@@ -110,16 +115,34 @@ def mark_request(state, now=None):
     atomic_json(Path(state) / "control.json", control)
 
 
-def defer_origin(state, retry_after, status, now=None):
+def defer_origin(state, retry_after, status, now=None, *, source=None):
     now = now or now_utc()
     control = load_control(state)
     until = retry_after_until(retry_after, now)
+    if status == 403:
+        # Política local conservadora. Um Retry-After curto não libera o bloqueio.
+        until = max(until, now + dt.timedelta(seconds=DEFAULT_COOLDOWN_SECONDS))
     if control.get("not_before"):
         until = max(until, parse_time(control["not_before"]))
     control.update(not_before=iso(until), last_request_at=iso(now),
-                   last_http_status=int(status), reason="origin_rate_limit")
+                   last_http_status=int(status),
+                   reason="origin_forbidden" if status == 403 else "origin_rate_limit")
+    if status == 403:
+        # Mantém o último incidente mesmo depois de mark_request(). Sem query,
+        # credenciais, corpo de resposta ou cabeçalhos da requisição.
+        control["last_forbidden"] = {"at": iso(now), "not_before": iso(until),
+                                     "path": urlsplit(source).path if source else None}
     atomic_json(Path(state) / "control.json", control)
     return until
+
+
+def stop_forbidden(state, url, error):
+    retry = error.headers.get("Retry-After") if error.headers else None
+    until = defer_origin(state, retry, 403, source=url)
+    raise OriginForbidden(
+        f"CHIRPS HTTP 403: acesso negado em {urlsplit(url).path}. "
+        f"Consultas suspensas até {iso(until)}. Se persistir, consultar o CHC."
+    ) from error
 
 
 def checkpoint_path(state, context):
@@ -205,14 +228,17 @@ def merge_state(local, remote, name):
         if remote is None:
             return local
         validate_control(remote)
-        merged = dict(remote)
-        for field in ("not_before", "last_request_at"):
-            choices = [x[field] for x in (local, remote) if x.get(field)]
-            if choices:
-                merged[field] = max(choices, key=parse_time)
-        if local.get("reason"):
-            merged["reason"] = local["reason"]
-            merged["last_http_status"] = local.get("last_http_status")
+        # Mantenha juntos o prazo mais restritivo, o motivo e o código HTTP.
+        active = max((remote, local), key=lambda c: (
+            parse_time(c["not_before"]) if c.get("not_before") else dt.datetime.min.replace(tzinfo=UTC),
+            c.get("reason") == "origin_forbidden"))
+        merged = dict(active)
+        requests = [c["last_request_at"] for c in (local, remote) if c.get("last_request_at")]
+        if requests:
+            merged["last_request_at"] = max(requests, key=parse_time)
+        incidents = [c["last_forbidden"] for c in (local, remote) if c.get("last_forbidden")]
+        if incidents:
+            merged["last_forbidden"] = max(incidents, key=lambda event: parse_time(event["at"]))
         return merged
     validate_checkpoint(local)
     if name != checkpoint_path(".", local["context"]).name:

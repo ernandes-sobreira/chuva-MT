@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 from chirps_checkpoint import (ALGORITHM, SCHEMA, MAX_NEW_FILES, MIN_INTERVAL_SECONDS,
     DeferredDownload, atomic_json, checkpoint_path, defer_origin, digest, iso,
     load_checkpoint, load_control, mark_request, may_request, now_utc, parse_time,
-    source_url, validate_checkpoint)
+    OriginForbidden, source_url, stop_forbidden, validate_checkpoint)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,10 +33,10 @@ CANDIDATE = ROOT / ".work" / "chirps-v3-result.json"
 
 
 def download(url, target):
-    """Uma tentativa, sem insistir após 429/503; pausa também vale entre execuções."""
+    """Uma tentativa. Pausas por 403, 429 ou 503 valem entre execuções."""
     control = load_control(STATE)
     if not may_request(STATE):
-        if control.get("reason") == "origin_rate_limit":
+        if control.get("reason") in ("origin_rate_limit", "origin_forbidden"):
             raise DeferredDownload("Origem em pausa até " + control["not_before"])
         delay = (parse_time(control["not_before"]) - now_utc()).total_seconds()
         if delay > 0:
@@ -54,6 +54,8 @@ def download(url, target):
                 out.write(block)
     except urllib.error.HTTPError as exc:
         target.unlink(missing_ok=True)
+        if exc.code == 403:
+            stop_forbidden(STATE, url, exc)
         if exc.code in (429, 503):
             until = defer_origin(STATE, exc.headers.get("Retry-After") if exc.headers else None, exc.code)
             raise DeferredDownload(f"CHIRPS HTTP {exc.code}: progresso preservado; não solicitar antes de {iso(until)}") from exc
@@ -257,4 +259,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OriginForbidden as exc:
+        # O workflow usa --checkpoint-only em caso de falha.
+        sys.exit(str(exc))
