@@ -91,6 +91,8 @@ class Fixture:
         day = int(re.search(r'\.(\d{2})\.tif$', url).group(1))
         if day in self.failures:
             code, headers = self.failures[day]
+            if code == 'timeout':
+                raise URLError(TimeoutError('timed out'))
             raise HTTPError(url, code, 'fixture HTTP failure', headers, None)
         return io.BytesIO(str(day).encode())
 
@@ -392,6 +394,22 @@ class ProcessingTests(OfflineCase):
         self.assertEqual(len(fx.requests), 1)
         self.assertFalse(fx.candidate.exists())
 
+    def test_connect_timeout_preserves_progress_and_resumes(self):
+        fx = Fixture(self)
+        fx.failures[3] = ('timeout', None)
+        fx.run()  # Não levanta exceção: o job não fica vermelho por falha de rede.
+        self.assertEqual(len(fx.requests), 3)
+        self.assertEqual(sorted(fx.checkpoint()['days']), ['01', '02'])
+        self.assertFalse(fx.candidate.exists())
+        self.assertEqual(fx.months.read_bytes(), fx.original_bytes)
+        fx.run()  # Ainda em pausa: nenhuma nova requisição.
+        self.assertEqual(len(fx.requests), 3)
+        fx.failures.clear()
+        fx.clock.tomorrow()
+        fx.run()
+        self.assertTrue(fx.requests[3][0].endswith('.03.tif'))
+        self.assertIn('03', fx.checkpoint()['days'])
+
     def test_corrupted_checkpoint_fails_before_network(self):
         fx = Fixture(self)
         fx.run()
@@ -619,9 +637,10 @@ class QueuePriorityTests(OfflineCase):
         before = path.read_bytes()
         fx.clock.tomorrow()
         with patch.object(process, 'urlopen', side_effect=URLError(TimeoutError('offline timeout'))):
-            with self.assertRaises(URLError):
-                fx.run()
+            fx.run()  # Falha de rede vira pausa curta, não erro do processamento.
         self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(cp.load_control(fx.state)['reason'], 'origin_rate_limit')
+        self.assertFalse(cp.may_request(fx.state))
         self.assertFalse(fx.candidate.exists())
         fx.publish(checkpoint_only=True)
         self.assertEqual(fx.months.read_bytes(), fx.original_bytes)
