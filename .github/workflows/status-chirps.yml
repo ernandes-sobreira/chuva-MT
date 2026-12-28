@@ -39,7 +39,7 @@ jobs:
         run: |
           git config user.name "chuva-mt-bot"
           git config user.email "chuva-mt-bot@users.noreply.github.com"
-          git add dados/status_chirps.json
+          git add -- dados/status_chirps.json .state/chirps-v3/control.json
           if ! git diff --cached --quiet; then
             git commit -m "Atualiza status preliminar/definitivo CHIRPS"
             git pull --rebase origin main

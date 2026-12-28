@@ -178,6 +178,157 @@ class RetryAndStateTests(OfflineCase):
             self.assertNotEqual(cp.checkpoint_path(fx.state, ctx), cp.checkpoint_path(fx.state, altered))
 
 
+class AuditRecoveryTests(OfflineCase):
+    def setUp(self):
+        super().setUp()
+        fx = self.fx = Fixture(self)
+        fx.clock.value = dt.datetime(2026, 12, 27, 18, tzinfo=cp.UTC)
+        self.enterContext(patch.object(audit, 'OUT', fx.status))
+        self.enterContext(patch.object(audit, 'MONTHS', fx.months))
+        self.log = self.enterContext(patch('sys.stderr', new_callable=io.StringIO))
+        fx.data['2026-11'] = {**fx.data['2026-10'], 'parcial': True, 'dias_observados': 25}
+        fx.months.write_text(json.dumps(fx.data))
+        fx.status.write_text(json.dumps({'meses': {
+            '2026-11': {'final_completo': True, 'dias_final': 30},
+            '2026-12': {'final_completo': False, 'dias_preliminar': 15}}}))
+        self.before = {p: p.read_bytes() for p in (fx.status, fx.months)}
+        self.final = [f'chirps-v3.0.sat.2026.11.{d:02d}.tif' for d in range(1, 31)]
+        self.prelim = [f'chirps-v3.0.prelim.2026.12.{d:02d}.tif' for d in range(1, 16)]
+
+    def failed(self, responses):
+        with patch.object(audit, 'directory_listing', side_effect=responses) as listing:
+            with self.assertRaises(SystemExit) as failure:
+                audit.main()
+            self.assertEqual(failure.exception.code, 1)
+        for path, original in self.before.items():
+            self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(listing.call_count, len(responses))
+        return listing
+
+    def test_wrapped_timeout_retries_only_failed_directory(self):
+        fx = self.fx
+        with patch.object(audit, 'directory_listing', side_effect=[
+                self.final, URLError(TimeoutError('timed out')), self.prelim]) as listing:
+            audit.main()
+        urls = [call.args[0] for call in listing.call_args_list]
+        self.assertEqual(urls, [audit.BASE + '/' + part + '/sat/2026/'
+                                for part in ('final', 'prelim', 'prelim')])
+        self.assertEqual(fx.clock.sleeps, [60, 60])
+        self.assertFalse(cp.may_request(fx.state))
+        report = json.loads(fx.status.read_text())
+        self.assertEqual(report['meses']['2026-11']['situacao_no_site'], 'parcial')
+        self.assertEqual(report['meses']['2026-12']['dias_preliminar'], 15)
+        self.assertEqual(process.choose_target(report, fx.data), ('2026-11', 'final', 30))
+        self.assertEqual(fx.months.read_bytes(), self.before[fx.months])
+
+    def test_retry_budget_is_shared_across_directories(self):
+        self.failed([TimeoutError(), self.final, TimeoutError()])
+        self.assertIn('/prelim/sat/2026/', self.log.getvalue())
+
+    def test_no_retry_on_other_network_error(self):
+        self.failed([URLError('DNS error')])
+
+    def test_429_stops_and_persists_pause_for_processor(self):
+        fx = self.fx
+        fx.init_git()
+        self.failed([HTTPError('url', 429, 'limit', {'Retry-After': '172800'}, None)])
+        fx.publish(checkpoint_only=True)
+        self.assertEqual(cp.load_control(fx.state)['not_before'], cp.iso(fx.clock.now() + dt.timedelta(days=2)))
+        fx.clock.tomorrow()
+        fx.run()
+        self.assertEqual(fx.requests, [])
+
+    def test_503_without_retry_after_stops_for_one_day(self):
+        fx = self.fx
+        self.failed([self.final, HTTPError('url', 503, 'busy', {}, None)])
+        self.assertEqual(cp.load_control(fx.state)['not_before'], cp.iso(fx.clock.now() + dt.timedelta(days=1)))
+
+    def test_new_year_without_directory_is_allowed(self):
+        self.fx.clock.value = dt.datetime(2027, 1, 1, tzinfo=cp.UTC)
+        missing = HTTPError('url', 404, 'missing', {}, None)
+        with patch.object(audit, 'directory_listing', side_effect=[self.final, self.prelim, missing, missing]):
+            audit.main()
+        report = json.loads(self.fx.status.read_text())['meses']
+        self.assertTrue(report['2026-11']['final_completo'])
+        self.assertFalse(report['2027-01']['final_completo'])
+        self.assertEqual(self.fx.clock.sleeps, [60, 60, 60])
+
+    def test_missing_final_day_cannot_erase_completed_month(self):
+        self.failed([self.final[:-1] + self.final[:1], self.prelim])
+
+    def test_unexpected_empty_prelim_does_not_erase_december(self):
+        self.failed([self.final, []])
+
+    def test_truncated_http_response_preserves_previous_audit(self):
+        response = io.BytesIO(b'<html>')
+        response.status = 200
+        response.headers = {'Content-Length': '5000'}
+        with patch.object(audit.urllib.request, 'urlopen', return_value=response) as request:
+            with self.assertRaises(SystemExit):
+                audit.main()
+        request.assert_called_once()
+        self.assertEqual(self.fx.status.read_bytes(), self.before[self.fx.status])
+
+    def test_http_200_without_listing_does_not_replace_report(self):
+        response = io.BytesIO(b'<html>Maintenance</html>')
+        response.status = 200
+        response.headers = {}
+        with patch.object(audit.urllib.request, 'urlopen', return_value=response) as request:
+            with self.assertRaises(SystemExit):
+                audit.main()
+        request.assert_called_once()
+        self.assertEqual(self.fx.status.read_bytes(), self.before[self.fx.status])
+
+    def test_same_partial_coverage_does_not_request_reprocessing(self):
+        fx = self.fx
+        fx.data['2026-12'] = {**fx.data['2026-11'], 'dias_observados': 15}
+        fx.months.write_text(json.dumps(fx.data))
+        with patch.object(audit, 'directory_listing', side_effect=[self.final, self.prelim]):
+            audit.main()
+        report = json.loads(fx.status.read_text())['meses']
+        self.assertIs(report['2026-11']['requer_reprocessamento'], True)
+        self.assertIs(report['2026-12']['requer_reprocessamento'], False)
+
+    def test_atomic_write_failure_keeps_last_report(self):
+        with patch.object(audit, 'audit', return_value={'meses': {}}), \
+             patch.object(cp.os, 'replace', side_effect=OSError('write failed')):
+            with self.assertRaises(SystemExit):
+                audit.main()
+        self.assertEqual(self.fx.status.read_bytes(), self.before[self.fx.status])
+
+    def test_20_days_survive_failed_audit_then_21_to_30_only(self):
+        fx = self.fx
+        fx.init_git()
+        for _ in range(4):
+            fx.run()
+            fx.clock.tomorrow()
+        saved = fx.checkpoint()['days']
+        self.assertEqual(len(saved), 20)
+        fx.requests.clear()
+        self.failed([URLError(TimeoutError()), TimeoutError()])
+        fx.publish(checkpoint_only=True)
+        self.assertEqual(saved, fx.checkpoint()['days'])
+        fx.clock.tomorrow()
+        fx.run()
+        fx.publish()
+        self.assertEqual(len(fx.checkpoint()['days']), 25)
+        self.assertFalse(fx.candidate.exists())
+        self.assertEqual(fx.months.read_bytes(), self.before[fx.months])
+        fx.clock.tomorrow()
+        fx.run()
+        self.assertEqual([url for url, _ in fx.requests],
+                         [cp.source_url(fx.checkpoint()['context'], d) for d in range(21, 31)])
+        self.assertTrue(all((b[1] - a[1]).total_seconds() >= 60
+                            for a, b in zip(fx.requests, fx.requests[1:])))
+        fx.publish()
+        days = fx.checkpoint()['days']
+        self.assertTrue(all(days[d] == saved[d] for d in saved))
+        result = json.loads(fx.months.read_text())['2026-11']
+        self.assertFalse(result['preliminar'] or result['parcial'])
+        self.assertEqual(result['dias_observados'], 30)
+        self.assertEqual(len(result['v']), 142)
+
+
 class ForbiddenTests(OfflineCase):
     def test_first_final_forbidden_preserves_partial_november_and_blocks_audit(self):
         fx = Fixture(self)
