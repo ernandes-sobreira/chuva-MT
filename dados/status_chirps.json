@@ -1,9 +1,9 @@
 {
   "_meta": {
-    "data_verificacao": "2026-12-28",
+    "data_verificacao": "2026-12-29",
     "fonte": "Climate Hazards Center, CHIRPS v3.0, daily/sat",
     "observacao": "Arquivo final encontrado não implica que os valores municipais já foram recalculados. Versões distintas não são misturadas.",
-    "verificado_em": "2026-12-28T21:37:10+00:00"
+    "verificado_em": "2026-12-29T18:58:18+00:00"
   },
   "meses": {
     "2026-07": {
