@@ -1,9 +1,9 @@
 {
   "_meta": {
-    "data_verificacao": "2026-12-29",
+    "data_verificacao": "2026-12-30",
     "fonte": "Climate Hazards Center, CHIRPS v3.0, daily/sat",
     "observacao": "Arquivo final encontrado não implica que os valores municipais já foram recalculados. Versões distintas não são misturadas.",
-    "verificado_em": "2026-12-29T18:58:18+00:00"
+    "verificado_em": "2026-12-30T18:35:26+00:00"
   },
   "meses": {
     "2026-07": {
@@ -79,7 +79,7 @@
     "2026-12": {
       "dias_final": 0,
       "dias_necessarios": 31,
-      "dias_preliminar": 15,
+      "dias_preliminar": 25,
       "final_completo": false,
       "fonte": "CHIRPS v3.0 sat",
       "origem_final": "https://data.chc.ucsb.edu/products/CHIRPS/v3.0/daily/final/sat/2026/",
