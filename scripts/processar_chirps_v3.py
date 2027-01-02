@@ -30,6 +30,8 @@ DATA = ROOT / "dados" / "mensal"
 BASE = "https://data.chc.ucsb.edu/products/CHIRPS/v3.0/daily"
 STATE = ROOT / ".state" / "chirps-v3"
 CANDIDATE = ROOT / ".work" / "chirps-v3-result.json"
+# Pausa curta após falha de rede, para a execução do dia seguinte não ser pulada.
+NETWORK_PAUSE_SECONDS = 6 * 60 * 60
 
 
 def download(url, target):
@@ -60,6 +62,13 @@ def download(url, target):
             until = defer_origin(STATE, exc.headers.get("Retry-After") if exc.headers else None, exc.code)
             raise DeferredDownload(f"CHIRPS HTTP {exc.code}: progresso preservado; não solicitar antes de {iso(until)}") from exc
         raise
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        # Servidor da UCSB lento ou fora do ar (conexão expirou): não é erro do
+        # processamento. Uma única tentativa, como antes; o progresso fica
+        # preservado e a próxima execução agendada tenta de novo após a pausa.
+        target.unlink(missing_ok=True)
+        until = defer_origin(STATE, str(NETWORK_PAUSE_SECONDS), 0)
+        raise DeferredDownload(f"CHIRPS sem resposta ({exc}): progresso preservado; não solicitar antes de {iso(until)}") from exc
     except Exception:
         target.unlink(missing_ok=True)
         raise
